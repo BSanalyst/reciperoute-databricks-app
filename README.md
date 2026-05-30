@@ -54,9 +54,83 @@ RecipeRoute is designed to handle that workflow in one personal Databricks App.
 - [Data Model](docs/data-model.md)
 - [Build Plan](docs/build-plan.md)
 
+## Phase 1 Setup
+
+The checked-in SQL setup targets the default Databricks Free Edition development
+location:
+
+```text
+catalog: workspace
+schema:  reciperoute
+```
+
+Run these files in a Databricks SQL Warehouse, in order:
+
+1. `sql/001_ddl.sql`
+2. `sql/002_seed.sql`
+
+The seed script is safe to rerun. It removes and recreates only the known Phase 1
+seed rows, including the configured Aldi store layout and recipe data. It does
+not seed a shopping trip; trips are created by the app.
+
+To use a different catalog or schema, copy the setup SQL and replace
+`workspace.reciperoute` with your target location, then set matching app
+environment variables:
+
+```text
+RECIPEROUTE_CATALOG=your_catalog
+RECIPEROUTE_SCHEMA=your_schema
+```
+
+## Deploying the App
+
+Databricks App mode uses Unity Catalog Delta tables through a Databricks SQL
+Warehouse.
+
+1. Run `sql/001_ddl.sql` and `sql/002_seed.sql` first.
+2. Create or edit the Databricks App.
+3. Add the SQL Warehouse as an App resource with key `sql-warehouse` and
+   `Can use` permission. `app.yaml` exposes this resource as
+   `DATABRICKS_WAREHOUSE_ID`.
+4. Add the required Unity Catalog tables as App resources with suitable
+   read/write permissions for `workspace.reciperoute`.
+5. Deploy the App.
+
+The deployed App uses Databricks App identity through the Databricks SDK and SQL
+Connector. Do not configure personal access tokens, OAuth secrets, client
+secrets, server hostnames or warehouse HTTP paths for deployed App mode.
+
+[app.yaml](app.yaml) keeps only non-sensitive defaults plus the SQL Warehouse
+resource reference:
+
+```yaml
+command: ['streamlit', 'run', 'app.py']
+env:
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: sql-warehouse
+  - name: RECIPEROUTE_CATALOG
+    value: workspace
+  - name: RECIPEROUTE_SCHEMA
+    value: reciperoute
+```
+
+## Running Locally
+
+Local demo mode is in-memory SQLite and is only for local smoke tests. It must be
+enabled explicitly:
+
+```powershell
+$env:RECIPEROUTE_LOCAL_DEMO = 'true'
+streamlit run app.py
+```
+
+Without `RECIPEROUTE_LOCAL_DEMO=true`, missing Databricks SQL configuration is
+shown as an app configuration error rather than silently falling back to local
+mode.
+
 ## Current Status
 
-Product definition complete. The next stage is implementing the first working vertical slice:
+Phase 1 vertical slice implemented for the seeded demo journey:
 
 ```text
 Seeded recipes
@@ -64,5 +138,5 @@ Seeded recipes
   → pantry deduction
   → choose store
   → generate shopping route
-  → correct one aisle assignment
+  → correct coconut milk from Tins and Sauces to World Foods
   → regenerate an improved route
