@@ -6,8 +6,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from app.config import AppConfig
-from app.db import LocalRecipeRouteRepository
-from app.models import PantryDeduction, SelectedRecipe
+from app.db import DuplicateRecipeUrlError, LocalRecipeRouteRepository
+from app.models import (
+    PantryDeduction,
+    RecipeIngredientInput,
+    RecipeInput,
+    SelectedRecipe,
+    build_route_signature,
+    normalise_recipe_url,
+    route_needs_regeneration,
+)
 from app.seed_data import (
     RECIPES,
     SHOPPING_ITEMS,
@@ -109,6 +117,123 @@ def test_local_repository_can_be_used_from_threads_and_recreated() -> None:
             )
 
         assert results == [len(RECIPES), len(RECIPES)]
+
+
+def test_manual_recipe_can_be_saved_and_retrieved() -> None:
+    with TemporaryDirectory() as temp_dir:
+        repository = LocalRecipeRouteRepository(_demo_db_path(temp_dir))
+        recipe = _manual_pasta_recipe("manual-pasta")
+
+        repository.save_recipe(recipe)
+        saved_recipe = repository.get_recipe("manual-pasta")
+
+        assert saved_recipe is not None
+        assert saved_recipe["recipe_name"] == "Manual pasta"
+        assert saved_recipe["source_type"] == "manual"
+
+
+def test_manual_recipe_ingredients_appear_in_calculation_outputs() -> None:
+    with TemporaryDirectory() as temp_dir:
+        repository = LocalRecipeRouteRepository(_demo_db_path(temp_dir))
+        repository.save_recipe(_manual_pasta_recipe("manual-pasta"))
+        repository.save_draft_trip(
+            trip_id="trip-manual-review",
+            trip_name="Manual recipe review",
+            store_id="aldi-usual",
+            recipes=[SelectedRecipe("manual-pasta", 4.0)],
+            pantry=[],
+        )
+
+        ingredients = {
+            row["shopping_item_id"]: row
+            for row in repository.get_ingredient_review("trip-manual-review")
+        }
+
+        assert ingredients["pasta"]["required_quantity"] == 400.0
+        assert ingredients["cheddar"]["required_quantity"] == 100.0
+
+
+def test_manual_recipe_contributes_to_final_route() -> None:
+    with TemporaryDirectory() as temp_dir:
+        repository = LocalRecipeRouteRepository(_demo_db_path(temp_dir))
+        repository.save_recipe(_manual_pasta_recipe("manual-pasta"))
+        repository.save_draft_trip(
+            trip_id="trip-manual-route",
+            trip_name="Manual recipe route",
+            store_id="aldi-usual",
+            recipes=[
+                SelectedRecipe("manual-pasta", 2.0),
+                SelectedRecipe("chickpea-curry", 4.0),
+            ],
+            pantry=[],
+        )
+
+        route = {
+            row["shopping_item_id"]: row
+            for row in repository.generate_route("trip-manual-route")
+        }
+
+        assert route["pasta"]["quantity_to_buy"] == 200.0
+        assert route["pasta"]["section_name"] == "Dry Goods"
+        assert route["cheddar"]["quantity_to_buy"] == 50.0
+
+
+def test_duplicate_normalised_website_urls_are_detected() -> None:
+    with TemporaryDirectory() as temp_dir:
+        repository = LocalRecipeRouteRepository(_demo_db_path(temp_dir))
+        recipe = _manual_pasta_recipe(
+            "website-pasta",
+            source_type="website",
+            source_url="HTTPS://Example.com/Recipe/?b=2&a=1#method",
+        )
+        repository.save_recipe(recipe)
+
+        duplicate = repository.find_recipe_by_normalised_url(
+            normalise_recipe_url("https://example.com/Recipe/?a=1&b=2")
+        )
+        assert duplicate is not None
+        assert duplicate["recipe_id"] == "website-pasta"
+
+        duplicate_recipe = _manual_pasta_recipe(
+            "website-pasta-copy",
+            source_type="website",
+            source_url="https://example.com/Recipe/?a=1&b=2",
+        )
+        try:
+            repository.save_recipe(duplicate_recipe)
+        except DuplicateRecipeUrlError as exc:
+            assert exc.existing_recipe["recipe_id"] == "website-pasta"
+        else:
+            raise AssertionError("Duplicate website URL was not detected.")
+
+
+def test_changed_trip_inputs_mark_route_for_regeneration() -> None:
+    saved_signature = build_route_signature(
+        [SelectedRecipe("manual-pasta", 2.0)],
+        [PantryDeduction("pasta", 50.0, "g")],
+        "aldi-usual",
+    )
+    changed_servings = build_route_signature(
+        [SelectedRecipe("manual-pasta", 4.0)],
+        [PantryDeduction("pasta", 50.0, "g")],
+        "aldi-usual",
+    )
+    changed_pantry = build_route_signature(
+        [SelectedRecipe("manual-pasta", 2.0)],
+        [PantryDeduction("pasta", 100.0, "g")],
+        "aldi-usual",
+    )
+    changed_store = build_route_signature(
+        [SelectedRecipe("manual-pasta", 2.0)],
+        [PantryDeduction("pasta", 50.0, "g")],
+        "other-store",
+    )
+
+    assert not route_needs_regeneration([], saved_signature, changed_servings)
+    assert not route_needs_regeneration([{"item": "pasta"}], saved_signature, saved_signature)
+    assert route_needs_regeneration([{"item": "pasta"}], saved_signature, changed_servings)
+    assert route_needs_regeneration([{"item": "pasta"}], saved_signature, changed_pantry)
+    assert route_needs_regeneration([{"item": "pasta"}], saved_signature, changed_store)
 
 
 def test_route_sql_scales_aggregates_and_deducts_pantry() -> None:
@@ -213,3 +338,33 @@ def test_store_correction_persists_after_repository_recreation() -> None:
 
 def _demo_db_path(temp_dir: str) -> Path:
     return Path(temp_dir) / "reciperoute_demo.db"
+
+
+def _manual_pasta_recipe(
+    recipe_id: str,
+    *,
+    source_type: str = "manual",
+    source_url: str | None = None,
+) -> RecipeInput:
+    return RecipeInput(
+        recipe_id=recipe_id,
+        recipe_name="Manual pasta",
+        source_type=source_type,
+        source_url=source_url,
+        normalised_url=normalise_recipe_url(source_url),
+        base_servings=2.0,
+        ingredients=[
+            RecipeIngredientInput(
+                shopping_item_id="pasta",
+                quantity=200.0,
+                unit="g",
+                raw_description="200g pasta",
+            ),
+            RecipeIngredientInput(
+                shopping_item_id="cheddar",
+                quantity=50.0,
+                unit="g",
+                raw_description="50g cheddar",
+            ),
+        ],
+    )

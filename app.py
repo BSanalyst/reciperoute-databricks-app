@@ -5,8 +5,20 @@ from uuid import uuid4
 import streamlit as st
 
 from app.config import AppConfig
-from app.db import RecipeRouteRepository, create_repository
-from app.models import PantryDeduction, SelectedRecipe
+from app.db import DuplicateRecipeUrlError, RecipeRouteRepository, create_repository
+from app.models import (
+    PantryDeduction,
+    RecipeIngredientInput,
+    RecipeInput,
+    SelectedRecipe,
+    build_route_signature,
+    normalise_recipe_url,
+    route_needs_regeneration,
+)
+
+
+SOURCE_TYPES = ("manual", "family", "cookbook", "website")
+UNIT_OPTIONS = ("g", "ml", "tin", "item", "clove", "pack")
 
 
 @st.cache_resource
@@ -55,7 +67,7 @@ def main() -> None:
     )
 
     with tabs[0]:
-        render_recipe_library(recipes)
+        render_recipe_library(repository, recipes, shopping_items)
 
     selected_recipes = selected_recipe_models()
     pantry_deductions = pantry_models()
@@ -109,10 +121,23 @@ def initialise_state(recipes: list[dict], stores: list[dict]) -> None:
         st.session_state.pantry_by_item_unit = {}
     if "route_rows" not in st.session_state:
         st.session_state.route_rows = []
+    if "route_signature" not in st.session_state:
+        st.session_state.route_signature = None
+    if "add_recipe_row_count" not in st.session_state:
+        st.session_state.add_recipe_row_count = 1
 
 
-def render_recipe_library(recipes: list[dict]) -> None:
+def render_recipe_library(
+    repository: RecipeRouteRepository,
+    recipes: list[dict],
+    shopping_items: list[dict],
+) -> None:
     st.subheader("Recipe Library and Meal Planner")
+    if st.session_state.get("recipe_save_message"):
+        st.success(st.session_state.pop("recipe_save_message"))
+
+    render_add_recipe(repository, shopping_items)
+
     recipe_names = {recipe["recipe_name"]: recipe["recipe_id"] for recipe in recipes}
     selected_names = [
         recipe["recipe_name"]
@@ -158,6 +183,140 @@ def render_recipe_library(recipes: list[dict]) -> None:
         hide_index=True,
         use_container_width=True,
     )
+
+
+def render_add_recipe(
+    repository: RecipeRouteRepository, shopping_items: list[dict]
+) -> None:
+    with st.expander("Add Recipe"):
+        item_labels = {
+            item["item_name"]: item["shopping_item_id"] for item in shopping_items
+        }
+        item_names = list(item_labels)
+
+        recipe_name = st.text_input("Recipe name", key="add_recipe_name")
+        source_type = st.selectbox(
+            "Source type",
+            options=SOURCE_TYPES,
+            key="add_recipe_source_type",
+        )
+        source_url = None
+        normalised_url = None
+        duplicate_recipe = None
+        if source_type == "website":
+            source_url = st.text_input("Source URL", key="add_recipe_source_url")
+            normalised_url = normalise_recipe_url(source_url)
+            if normalised_url:
+                duplicate_recipe = repository.find_recipe_by_normalised_url(
+                    normalised_url
+                )
+                if duplicate_recipe:
+                    st.warning(
+                        "This website recipe is already saved as "
+                        f"{duplicate_recipe['recipe_name']}."
+                    )
+                    if st.button("Use Existing Recipe", key="reuse_existing_recipe"):
+                        add_recipe_to_trip(
+                            duplicate_recipe["recipe_id"],
+                            float(duplicate_recipe["base_servings"]),
+                        )
+                        st.session_state.recipe_save_message = (
+                            f"Added {duplicate_recipe['recipe_name']} to this trip."
+                        )
+                        st.rerun()
+
+        base_servings = st.number_input(
+            "Base servings",
+            min_value=0.5,
+            max_value=20.0,
+            value=4.0,
+            step=0.5,
+            key="add_recipe_base_servings",
+        )
+
+        row_count = st.number_input(
+            "Ingredient rows",
+            min_value=1,
+            max_value=12,
+            value=int(st.session_state.add_recipe_row_count),
+            step=1,
+            key="add_recipe_row_count_input",
+        )
+        st.session_state.add_recipe_row_count = int(row_count)
+
+        ingredients = ingredient_inputs(item_names, item_labels)
+
+        if st.button("Save Recipe", type="primary", key="save_added_recipe"):
+            if not recipe_name.strip():
+                st.warning("Enter a recipe name before saving.")
+                return
+            if duplicate_recipe:
+                st.warning("Use the existing saved recipe or change the website URL.")
+                return
+            recipe_id = f"recipe-{uuid4()}"
+            recipe = RecipeInput(
+                recipe_id=recipe_id,
+                recipe_name=recipe_name.strip(),
+                source_type=source_type,
+                source_url=source_url.strip() if source_url else None,
+                normalised_url=normalised_url,
+                base_servings=float(base_servings),
+                ingredients=ingredients,
+            )
+            try:
+                repository.save_recipe(recipe)
+            except DuplicateRecipeUrlError as exc:
+                st.warning(
+                    "This website recipe is already saved as "
+                    f"{exc.existing_recipe['recipe_name']}."
+                )
+                return
+
+            add_recipe_to_trip(recipe_id, float(base_servings))
+            st.session_state.recipe_save_message = f"Saved {recipe.recipe_name}."
+            st.rerun()
+
+
+def ingredient_inputs(
+    item_names: list[str], item_labels: dict[str, str]
+) -> list[RecipeIngredientInput]:
+    ingredients: list[RecipeIngredientInput] = []
+    for index in range(st.session_state.add_recipe_row_count):
+        st.markdown(f"Ingredient {index + 1}")
+        item_name = st.selectbox(
+            "Shopping item",
+            options=item_names,
+            key=f"add_recipe_item_{index}",
+        )
+        quantity = st.number_input(
+            "Quantity",
+            min_value=0.01,
+            max_value=10000.0,
+            value=1.0,
+            step=0.5,
+            key=f"add_recipe_quantity_{index}",
+        )
+        unit = st.selectbox("Unit", options=UNIT_OPTIONS, key=f"add_recipe_unit_{index}")
+        note = st.text_input(
+            "Note or original description",
+            key=f"add_recipe_note_{index}",
+        )
+        description = note.strip() or f"{format_quantity(quantity)} {unit} {item_name}"
+        ingredients.append(
+            RecipeIngredientInput(
+                shopping_item_id=item_labels[item_name],
+                quantity=float(quantity),
+                unit=unit,
+                raw_description=description,
+            )
+        )
+    return ingredients
+
+
+def add_recipe_to_trip(recipe_id: str, base_servings: float) -> None:
+    if recipe_id not in st.session_state.selected_recipe_ids:
+        st.session_state.selected_recipe_ids.append(recipe_id)
+    st.session_state.servings_by_recipe[recipe_id] = base_servings
 
 
 def render_ingredient_review(repository: RecipeRouteRepository) -> None:
@@ -252,10 +411,16 @@ def render_shopping_route(
         route_rows = repository.generate_route(st.session_state.trip_id)
         repository.save_route_snapshot(st.session_state.trip_id, route_rows)
         st.session_state.route_rows = route_rows
+        st.session_state.route_signature = current_route_signature()
 
-    route_rows = st.session_state.route_rows or repository.generate_route(
-        st.session_state.trip_id
-    )
+    route_rows = st.session_state.route_rows
+    if route_needs_regeneration(
+        route_rows,
+        st.session_state.route_signature,
+        current_route_signature(),
+    ):
+        st.warning("Shopping route needs regeneration after trip changes.")
+        return
     display_route(route_rows)
 
 
@@ -312,6 +477,7 @@ def render_teach_store(
         route_rows = repository.generate_route(st.session_state.trip_id)
         repository.save_route_snapshot(st.session_state.trip_id, route_rows)
         st.session_state.route_rows = route_rows
+        st.session_state.route_signature = current_route_signature()
         st.success(f"{selected_item_label} moved to {selected_section_label}.")
         display_route(route_rows, key_prefix="teach_route")
 
@@ -361,6 +527,12 @@ def route_detail_rows(route_rows: list[dict]) -> list[dict]:
         }
         for row in route_rows
     ]
+
+
+def current_route_signature() -> tuple:
+    return build_route_signature(
+        selected_recipe_models(), pantry_models(), st.session_state.store_id
+    )
 
 
 def selected_recipe_models() -> list[SelectedRecipe]:

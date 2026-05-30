@@ -11,7 +11,7 @@ from string import Template
 from typing import Any, Iterator, Protocol
 
 from app.config import AppConfig
-from app.models import PantryDeduction, SelectedRecipe
+from app.models import PantryDeduction, RecipeInput, SelectedRecipe
 from app.seed_data import (
     RECIPES,
     RECIPE_INGREDIENTS,
@@ -26,10 +26,31 @@ from app.sql_templates import TABLE_NAMES, load_sql, quote_sql_string, render_sq
 DEFAULT_LOCAL_DB_PATH = Path(__file__).resolve().parent.parent / ".local" / "reciperoute_demo.db"
 
 
+class DuplicateRecipeUrlError(ValueError):
+    """Raised when a website recipe URL already belongs to a saved recipe."""
+
+    def __init__(self, existing_recipe: dict[str, Any]) -> None:
+        self.existing_recipe = existing_recipe
+        super().__init__(
+            f"Recipe URL already saved as {existing_recipe['recipe_name']}."
+        )
+
+
 class RecipeRouteRepository(Protocol):
     """Data operations needed by the Phase 1 Streamlit workflow."""
 
     def list_recipes(self) -> list[dict[str, Any]]:
+        ...
+
+    def get_recipe(self, recipe_id: str) -> dict[str, Any] | None:
+        ...
+
+    def find_recipe_by_normalised_url(
+        self, normalised_url: str
+    ) -> dict[str, Any] | None:
+        ...
+
+    def save_recipe(self, recipe: RecipeInput) -> None:
         ...
 
     def list_shopping_items(self) -> list[dict[str, Any]]:
@@ -93,9 +114,93 @@ class LocalRecipeRouteRepository:
 
     def list_recipes(self) -> list[dict[str, Any]]:
         return self._fetch_all(
-            "SELECT recipe_id, recipe_name, source_type, base_servings "
+            "SELECT recipe_id, recipe_name, source_type, source_url, normalised_url, base_servings "
             "FROM recipe ORDER BY recipe_name"
         )
+
+    def get_recipe(self, recipe_id: str) -> dict[str, Any] | None:
+        rows = self._fetch_all(
+            """
+            SELECT recipe_id, recipe_name, source_type, source_url,
+                   normalised_url, base_servings
+            FROM recipe
+            WHERE recipe_id = ?
+            """,
+            (recipe_id,),
+        )
+        return rows[0] if rows else None
+
+    def find_recipe_by_normalised_url(
+        self, normalised_url: str
+    ) -> dict[str, Any] | None:
+        rows = self._fetch_all(
+            """
+            SELECT recipe_id, recipe_name, source_type, source_url,
+                   normalised_url, base_servings
+            FROM recipe
+            WHERE normalised_url = ?
+            """,
+            (normalised_url,),
+        )
+        return rows[0] if rows else None
+
+    def save_recipe(self, recipe: RecipeInput) -> None:
+        if recipe.normalised_url:
+            existing_recipe = self.find_recipe_by_normalised_url(recipe.normalised_url)
+            if existing_recipe and existing_recipe["recipe_id"] != recipe.recipe_id:
+                raise DuplicateRecipeUrlError(existing_recipe)
+
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO recipe
+                  (recipe_id, recipe_name, source_type, source_url, normalised_url,
+                   base_servings, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(recipe_id) DO UPDATE SET
+                  recipe_name = excluded.recipe_name,
+                  source_type = excluded.source_type,
+                  source_url = excluded.source_url,
+                  normalised_url = excluded.normalised_url,
+                  base_servings = excluded.base_servings,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    recipe.recipe_id,
+                    recipe.recipe_name,
+                    recipe.source_type,
+                    recipe.source_url,
+                    recipe.normalised_url,
+                    recipe.base_servings,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                "DELETE FROM recipe_ingredient WHERE recipe_id = ?",
+                (recipe.recipe_id,),
+            )
+            conn.executemany(
+                """
+                INSERT INTO recipe_ingredient
+                  (recipe_ingredient_id, recipe_id, shopping_item_id,
+                   raw_description, quantity, unit, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        f"{recipe.recipe_id}-ingredient-{index + 1}",
+                        recipe.recipe_id,
+                        ingredient.shopping_item_id,
+                        ingredient.raw_description,
+                        ingredient.quantity,
+                        ingredient.unit,
+                        now,
+                    )
+                    for index, ingredient in enumerate(recipe.ingredients)
+                ],
+            )
 
     def list_shopping_items(self) -> list[dict[str, Any]]:
         return self._fetch_all(
@@ -442,11 +547,97 @@ class DatabricksRecipeRouteRepository:
     def list_recipes(self) -> list[dict[str, Any]]:
         return self._fetch_all(
             f"""
-            SELECT recipe_id, recipe_name, source_type, base_servings
+            SELECT recipe_id, recipe_name, source_type, source_url,
+                   normalised_url, base_servings
             FROM {self._config.table("recipe")}
             ORDER BY recipe_name
             """
         )
+
+    def get_recipe(self, recipe_id: str) -> dict[str, Any] | None:
+        rows = self._fetch_all(
+            f"""
+            SELECT recipe_id, recipe_name, source_type, source_url,
+                   normalised_url, base_servings
+            FROM {self._config.table("recipe")}
+            WHERE recipe_id = {quote_sql_string(recipe_id)}
+            """
+        )
+        return rows[0] if rows else None
+
+    def find_recipe_by_normalised_url(
+        self, normalised_url: str
+    ) -> dict[str, Any] | None:
+        rows = self._fetch_all(
+            f"""
+            SELECT recipe_id, recipe_name, source_type, source_url,
+                   normalised_url, base_servings
+            FROM {self._config.table("recipe")}
+            WHERE normalised_url = {quote_sql_string(normalised_url)}
+            """
+        )
+        return rows[0] if rows else None
+
+    def save_recipe(self, recipe: RecipeInput) -> None:
+        if recipe.normalised_url:
+            existing_recipe = self.find_recipe_by_normalised_url(recipe.normalised_url)
+            if existing_recipe and existing_recipe["recipe_id"] != recipe.recipe_id:
+                raise DuplicateRecipeUrlError(existing_recipe)
+
+        recipe_id_sql = quote_sql_string(recipe.recipe_id)
+        statements = [
+            f"""
+            DELETE FROM {self._config.table("recipe_ingredient")}
+            WHERE recipe_id = {recipe_id_sql}
+            """,
+            f"""
+            DELETE FROM {self._config.table("recipe")}
+            WHERE recipe_id = {recipe_id_sql}
+            """,
+            f"""
+            INSERT INTO {self._config.table("recipe")}
+              (recipe_id, recipe_name, source_type, source_url, normalised_url,
+               base_servings, created_at, updated_at)
+            VALUES
+              ({recipe_id_sql},
+               {quote_sql_string(recipe.recipe_name)},
+               {quote_sql_string(recipe.source_type)},
+               {_sql_value(recipe.source_url)},
+               {_sql_value(recipe.normalised_url)},
+               {recipe.base_servings},
+               current_timestamp(),
+               current_timestamp())
+            """,
+        ]
+        ingredient_rows = [
+            (
+                f"{recipe.recipe_id}-ingredient-{index + 1}",
+                recipe.recipe_id,
+                ingredient.shopping_item_id,
+                ingredient.raw_description,
+                ingredient.quantity,
+                ingredient.unit,
+                "current_timestamp()",
+            )
+            for index, ingredient in enumerate(recipe.ingredients)
+        ]
+        statements.extend(
+            self._insert_values_sql(
+                "recipe_ingredient",
+                (
+                    "recipe_ingredient_id",
+                    "recipe_id",
+                    "shopping_item_id",
+                    "raw_description",
+                    "quantity",
+                    "unit",
+                    "created_at",
+                ),
+                ingredient_rows,
+                raw_last_value=True,
+            )
+        )
+        self._execute_many(statements)
 
     def list_shopping_items(self) -> list[dict[str, Any]]:
         return self._fetch_all(
